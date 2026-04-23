@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Similarity-Weighted Divisive Normalization</title>
+
+  <!-- Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Source+Serif+Pro:ital,wght@0,400;0,600;1,400&display=swap" rel="stylesheet">
+
+  <!-- KaTeX for math rendering -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
+
+  <!-- React -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      background: #f8fafc;
+      font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+      color: #1f2937;
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+    h1, h2, h3, h4 { font-weight: 600; letter-spacing: -0.01em; }
+
+    /* Clean slider */
+    input[type=range] {
+      -webkit-appearance: none; appearance: none;
+    }
+    input[type=range]::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 16px; height: 16px; border-radius: 50%;
+      background: #ffffff; border: 2px solid #4b5563;
+      cursor: pointer;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.15);
+      transition: transform 0.1s;
+      margin-top: -6px;
+    }
+    input[type=range]::-webkit-slider-thumb:hover { transform: scale(1.1); }
+    input[type=range]::-moz-range-thumb {
+      width: 16px; height: 16px; border-radius: 50%;
+      background: #ffffff; border: 2px solid #4b5563;
+      cursor: pointer;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.15);
+    }
+    input[type=range]::-webkit-slider-runnable-track {
+      height: 4px; background: transparent; border-radius: 2px;
+    }
+
+    .katex { font-size: 1em !important; }
+    .katex-display { margin: 0 !important; }
+
+    /* Button press effect */
+    button { font-family: inherit; }
+    button:active { transform: translateY(1px); }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useRef, useCallback } = React;
+
+    /* ═════════════ Math helpers ═════════════
+     *
+     * The model: three options, each with a scalar value V_i and a position
+     * in an abstract 2D feature space. On each trial, every option's value
+     * gets independent Gaussian noise, then the options compete via divisive
+     * normalization where the cross-suppression weights are a similarity
+     * kernel over feature positions:
+     *
+     *                     V_i + e_i
+     *     R(i)  =  ----------------------------------
+     *              sigma_base + Sum_j sim(i,j) * (V_j + e_j)_+
+     *
+     *     Choice = argmax_i R(i)
+     *
+     * Choice probability is estimated by Monte Carlo — just run many trials
+     * and count how often each option wins.
+     */
+
+    // Standard Box-Muller: returns a single draw from N(0, 1).
+    function randn() {
+      let u = 0, v = 0;
+      while (u === 0) u = Math.random();
+      while (v === 0) v = Math.random();
+      return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+    }
+
+    // Similarity kernel between two positions in feature space.
+    //   `sign === -1` -> "similar options suppress each other" (classic)
+    //   `sign === +1` -> "dissimilar options suppress each other" (inverted)
+    // Lambda controls steepness for exponential/linear; cosine ignores lambda.
+    function simKernel(posI, posJ, lambda, sign, kernel) {
+      const dx = posI[0] - posJ[0];
+      const dy = posI[1] - posJ[1];
+      const d = Math.sqrt(dx*dx + dy*dy);           // Euclidean distance
+
+      if (kernel === "exponential") {
+        // Shepard-style: smooth, infinite support. sign=-1 -> decays with d.
+        return Math.exp(sign * lambda * d);
+      }
+      if (kernel === "linear") {
+        // Compact support: hits zero at d = 1/lambda (when sign=-1).
+        return Math.max(0, 1 - lambda * d * (sign === -1 ? 1 : -1));
+      }
+      if (kernel === "cosine") {
+        // Angle between position vectors from the origin.
+        // Remap cos in [-1,1] to s in [0,1]; flip for "dissimilar" direction.
+        const nI = Math.sqrt(posI[0]**2 + posI[1]**2);
+        const nJ = Math.sqrt(posJ[0]**2 + posJ[1]**2);
+        if (nI < 1e-9 || nJ < 1e-9) return 0;
+        const cos = (posI[0]*posJ[0] + posI[1]*posJ[1]) / (nI * nJ);
+        const s = (cos + 1) / 2;
+        return sign === -1 ? s : (1 - s);
+      }
+      return 1;
+    }
+
+    // Monte Carlo simulation at a single configuration.
+    // Returns choice probabilities [p1, p2, p3] over `nTrials` trials.
+    function runSim(positions, values, sigmas, lambda, sigBase, nTrials, sign, kernel) {
+      const n = positions.length;
+
+      // Precompute the full similarity matrix once — positions don't change
+      // within a call, only the noisy values do.
+      const sim = [];
+      for (let i = 0; i < n; i++) {
+        sim[i] = [];
+        for (let j = 0; j < n; j++) {
+          sim[i][j] = simKernel(positions[i], positions[j], lambda, sign, kernel);
+        }
+      }
+
+      const counts = new Array(n).fill(0);
+      for (let t = 0; t < nTrials; t++) {
+        // Add independent Gaussian noise to each option's value.
+        const noisy = values.map((v, i) => v + sigmas[i] * randn());
+
+        // Divisive normalization: each option's response is its own noisy
+        // value divided by (semisaturation + similarity-weighted sum of
+        // competitors). We clamp competitors to >= 0 so a negative draw
+        // doesn't accidentally *increase* another option's response.
+        const resp = noisy.map((nv, i) => {
+          let denom = sigBase;
+          for (let j = 0; j < n; j++) denom += sim[i][j] * Math.max(0, noisy[j]);
+          return nv / Math.max(denom, 1e-6);
+        });
+
+        // Winner-take-all: count whichever option has the highest response.
+        let best = 0;
+        for (let k = 1; k < n; k++) if (resp[k] > resp[best]) best = k;
+        counts[best]++;
+      }
+      return counts.map(c => c / nTrials);
+    }
+
+    // Sweep V3 over a G x G grid of feature-space positions, running a short
+    // simulation at each cell. Output is a flat Float32Array of (p1, p2, p3)
+    // triplets — that's what the choice-landscape heatmap renders.
+    function buildHeatmap(V1pos, V2pos, values, sigmas, lambda, sigBase, G, nTrials, sign, kernel) {
+      const out = new Float32Array(G * G * 3);
+      for (let gy = 0; gy < G; gy++) {
+        for (let gx = 0; gx < G; gx++) {
+          // Cell centers, with y flipped so row 0 is the top of the display.
+          const V3pos = [(gx + 0.5) / G, 1 - (gy + 0.5) / G];
+          const p = runSim([V1pos, V2pos, V3pos], values, sigmas, lambda, sigBase, nTrials, sign, kernel);
+          const idx = (gy * G + gx) * 3;
+          out[idx] = p[0]; out[idx+1] = p[1]; out[idx+2] = p[2];
+        }
+      }
+      return out;
+    }
+
+    // Map a (p1, p2, p3) probability triplet to an RGB color for the heatmap.
+    // Hand-tuned so V1 reads blueish, V2 reddish, V3 greenish, blended smoothly.
+    function toRGB(p1, p2, p3) {
+      const bg = 252;
+      const r = Math.round(bg - p1 * 190 + p2 *  5  - p3 * 50);
+      const g = Math.round(bg - p1 * 100 - p2 * 160 + p3 * 30);
+      const b = Math.round(bg +  p1 *  15 - p2 * 180 - p3 * 105);
+      return [Math.max(0,Math.min(255,r)), Math.max(0,Math.min(255,g)), Math.max(0,Math.min(255,b))];
+    }
+
+    /* ═════════════ KaTeX wrapper ═════════════ */
+    function TeX({ tex, block = false }) {
+      const ref = useRef(null);
+      useEffect(() => {
+        if (ref.current && window.katex) {
+          try {
+            window.katex.render(tex, ref.current, {
+              displayMode: block,
+              throwOnError: false,
+              output: "html"
+            });
+          } catch (e) { ref.current.textContent = tex; }
+        }
+      }, [tex, block]);
+      return <span ref={ref} />;
+    }
+
+    /* ═════════════ Constants ═════════════ */
+    const GRID   = 32;
+    const N_HEAT = 220;
+    const N_CUR  = 3500;
+    const SZ     = 340;   // Larger visualizations
+    const C1 = "#1e40af";  // Deep blue
+    const C2 = "#b91c1c";  // Deep red
+    const C3 = "#15803d";  // Deep green
+    const C1_LIGHT = "#dbeafe";
+    const C2_LIGHT = "#fee2e2";
+    const C3_LIGHT = "#dcfce7";
+
+    const SEPARATION_LEVELS = {
+      close:  { label: "Close",  gap: 0.18 },
+      medium: { label: "Medium", gap: 0.42 },
+      far:    { label: "Far",    gap: 0.68 },
+    };
+
+    const card = {
+      background: "#ffffff",
+      border: "1px solid #e5e7eb",
+      borderRadius: 12,
+      padding: "20px 22px",
+      boxShadow: "0 1px 3px rgba(15, 23, 42, 0.04), 0 1px 2px rgba(15, 23, 42, 0.03)"
+    };
+
+    const cardCompact = { ...card, padding: "16px 20px" };
+
+    /* ═════════════ Sub-components ═════════════ */
+    function SectionHeader({ children, hint }) {
+      return (
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 14, paddingBottom: 10, borderBottom: "1px solid #f1f5f9" }}>
+          <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: 1.8,
+            textTransform: "uppercase", color: "#475569" }}>
+            {children}
+          </div>
+          {hint && <div style={{ fontSize: 12, color: "#94a3b8", fontStyle: "italic" }}>{hint}</div>}
+        </div>
+      );
+    }
+
+    function Slider({ label, value, min, max, step, onChange, color, disabled }) {
+      const pct = ((value - min) / (max - min)) * 100;
+      return (
+        <div style={{ marginBottom: 14, opacity: disabled ? 0.5 : 1 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
+            <span style={{ fontSize: 13, color: "#334155", fontWeight: 500 }}>{label}</span>
+            <span style={{
+              fontSize: 13, fontWeight: 700, color: "#0f172a",
+              fontFamily: "'JetBrains Mono', monospace",
+              background: "#f1f5f9", padding: "2px 8px", borderRadius: 5
+            }}>{value.toFixed(2)}</span>
+          </div>
+          <div style={{ position: "relative", height: 20, display: "flex", alignItems: "center" }}>
+            <div style={{ position: "absolute", left: 0, right: 0, height: 4, background: "#e2e8f0", borderRadius: 99 }} />
+            <div style={{ position: "absolute", left: 0, width: `${pct}%`, height: 4, background: color || "#64748b", borderRadius: 99 }} />
+            <input type="range" min={min} max={max} step={step} value={value} disabled={disabled}
+              onChange={e => onChange(parseFloat(e.target.value))}
+              style={{ position: "relative", width: "100%", background: "transparent",
+                cursor: disabled ? "not-allowed" : "pointer", height: 20, outline: "none" }} />
+          </div>
+        </div>
+      );
+    }
+
+    function SubLabel({ children }) {
+      return (
+        <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: 1.4,
+          textTransform: "uppercase", color: "#64748b", marginBottom: 10 }}>
+          {children}
+        </div>
+      );
+    }
+
+    function SegmentedControl({ options, value, onChange, activeColor = "#0f172a" }) {
+      return (
+        <div style={{ display: "flex", borderRadius: 8, overflow: "hidden", border: "1px solid #cbd5e1", background: "#f8fafc" }}>
+          {options.map(({ key, label, sublabel }, i, arr) => {
+            const active = value === key;
+            return (
+              <button key={key} onClick={() => onChange(key)} style={{
+                flex: 1, padding: sublabel ? "10px 10px" : "9px 10px", border: "none",
+                borderRight: i < arr.length - 1 ? "1px solid #cbd5e1" : "none",
+                background: active ? activeColor : "transparent",
+                color: active ? "#ffffff" : "#475569",
+                fontSize: 13, fontWeight: active ? 600 : 500,
+                transition: "all 0.15s", lineHeight: 1.3, cursor: "pointer"
+              }}>
+                <div>{label}</div>
+                {sublabel && <div style={{ fontSize: 10.5, opacity: 0.85, marginTop: 3, fontWeight: 400, fontFamily: "'Source Serif Pro', serif", fontStyle: "italic" }}>{sublabel}</div>}
+              </button>
+            );
+          })}
+        </div>
+      );
+    }
+
+    /* ═════════════ Main App ═════════════ */
+    function App() {
+      const [sepLevel, setSepLevel] = useState("medium");
+      const sep = SEPARATION_LEVELS[sepLevel].gap;
+      const V1pos = [0.5 - sep/2, 0.55];
+      const V2pos = [0.5 + sep/2, 0.55];
+      const [V3pos, setV3pos] = useState([0.76, 0.28]);
+
+      const [V1val, setV1val] = useState(8.0);
+      const [V2val, setV2val] = useState(7.5);
+      const [V3val, setV3val] = useState(4.5);
+      const [s1, setS1] = useState(1.0);
+      const [s2, setS2] = useState(1.0);
+      const [s3, setS3] = useState(1.0);
+      const [lam, setLam] = useState(5.0);
+      const [lamSign, setLamSign] = useState(-1);
+      const [kernel, setKernel] = useState("exponential");
+      const [sigB, setSigB] = useState(0.3);
+
+      const [probs, setProbs] = useState([0.45, 0.38, 0.17]);
+      const [heatData, setHeatData] = useState(null);
+      const [computing, setComputing] = useState(false);
+
+      const heatRef  = useRef(null);
+      const spaceRef = useRef(null);
+      const dragging = useRef(false);
+
+      const params = [V1val, V2val, V3val, s1, s2, s3, lam, lamSign, kernel, sigB, sep];
+
+      useEffect(() => {
+        const p = runSim([V1pos, V2pos, V3pos], [V1val, V2val, V3val],
+          [s1, s2, s3], lam, sigB, N_CUR, lamSign, kernel);
+        setProbs(p);
+      }, [V3pos[0], V3pos[1], ...params]);
+
+      useEffect(() => {
+        setComputing(true);
+        const t = setTimeout(() => {
+          const d = buildHeatmap(V1pos, V2pos, [V1val, V2val, V3val],
+            [s1, s2, s3], lam, sigB, GRID, N_HEAT, lamSign, kernel);
+          setHeatData(d);
+          setComputing(false);
+        }, 100);
+        return () => clearTimeout(t);
+      }, params);
+
+      useEffect(() => {
+        if (!heatData || !heatRef.current) return;
+        const ctx = heatRef.current.getContext("2d");
+        const img = ctx.createImageData(GRID, GRID);
+        for (let i = 0; i < GRID * GRID; i++) {
+          const [r, g, b] = toRGB(heatData[i*3], heatData[i*3+1], heatData[i*3+2]);
+          img.data[i*4]=r; img.data[i*4+1]=g; img.data[i*4+2]=b; img.data[i*4+3]=255;
+        }
+        ctx.putImageData(img, 0, 0);
+      }, [heatData]);
+
+      const moveV3 = useCallback((e) => {
+        if (!spaceRef.current) return;
+        const rect = spaceRef.current.getBoundingClientRect();
+        const cx = e.touches ? e.touches[0].clientX : e.clientX;
+        const cy = e.touches ? e.touches[0].clientY : e.clientY;
+        setV3pos([
+          Math.max(0.04, Math.min(0.96, (cx - rect.left) / rect.width)),
+          Math.max(0.04, Math.min(0.96, 1 - (cy - rect.top) / rect.height))
+        ]);
+      }, []);
+
+      const toSVG = ([fx, fy]) => [fx * SZ, (1 - fy) * SZ];
+
+      const d1 = Math.hypot(V3pos[0]-V1pos[0], V3pos[1]-V1pos[1]);
+      const d2 = Math.hypot(V3pos[0]-V2pos[0], V3pos[1]-V2pos[1]);
+      const sim1 = simKernel(V3pos, V1pos, lam, lamSign, kernel);
+      const sim2 = simKernel(V3pos, V2pos, lam, lamSign, kernel);
+      const simV12 = simKernel(V1pos, V2pos, lam, lamSign, kernel);
+      const closerTo = d1 < d2 ? 1 : 2;
+      const maxP = Math.max(...probs);
+
+      const NodeMarker = ({ pos, col, label, size = 32 }) => (
+        <div style={{
+          position: "absolute",
+          left: pos[0] * SZ, top: (1 - pos[1]) * SZ,
+          transform: "translate(-50%,-50%)",
+          width: size, height: size, borderRadius: "50%",
+          background: "#fff", border: `3px solid ${col}`,
+          display: "flex", alignItems: "center", justifyContent: "center",
+          fontSize: 13, fontWeight: 700, color: col,
+          boxShadow: "0 2px 6px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.08)",
+          pointerEvents: "none", zIndex: 2
+        }}>{label}</div>
+      );
+
+      // Kernel TeX expressions
+      const kernelTeX = {
+        exponential: lamSign === -1 ? "e^{-\\lambda\\,d(i,j)}" : "e^{+\\lambda\\,d(i,j)}",
+        linear:      lamSign === -1 ? "\\max(0,\\,1 - \\lambda\\,d(i,j))" : "\\max(0,\\,1 + \\lambda\\,d(i,j))",
+        cosine:      lamSign === -1 ? "\\cos(\\theta_{ij})" : "1 - \\cos(\\theta_{ij})",
+      };
+      const fullEquation = `R(i) = \\frac{V_i + \\varepsilon_i}{\\sigma + \\displaystyle\\sum_{j} ${kernelTeX[kernel]} \\cdot (V_j + \\varepsilon_j)}`;
+
+      return (
+        <div style={{ padding: "28px 28px 40px", maxWidth: 1600, margin: "0 auto" }}>
+
+          {/* ═══════════ Header ═══════════ */}
+          <div style={{ marginBottom: 20 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
+              <div style={{
+                width: 8, height: 8, borderRadius: "50%",
+                background: `linear-gradient(135deg, ${C1}, ${C2}, ${C3})`
+              }} />
+              <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: 2.4,
+                textTransform: "uppercase", color: "#64748b" }}>
+                Context Effects Simulation
+              </div>
+            </div>
+            <h1 style={{ fontSize: 26, fontWeight: 700, color: "#0f172a", letterSpacing: -0.5, marginBottom: 8 }}>
+              Similarity-Weighted Divisive Normalization
+            </h1>
+            <p style={{ fontSize: 15, color: "#475569", maxWidth: 820, lineHeight: 1.55 }}>
+              A three-option choice model where options are embedded in a 2D abstract feature space
+              and normalized by a similarity kernel. Drag <strong style={{ color: C3 }}>V₃</strong> to
+              probe how the context option suppresses <strong style={{ color: C1 }}>V₁</strong> vs
+              <strong style={{ color: C2 }}> V₂</strong>.
+            </p>
+          </div>
+
+          {/* ═══════════ Equation ═══════════ */}
+          <div style={{ ...card, marginBottom: 16, padding: "24px 28px",
+            background: "linear-gradient(180deg, #ffffff 0%, #fafbfc 100%)" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 20 }}>
+              <div style={{ flex: 1, minWidth: 300 }}>
+                <SubLabel>Response Function</SubLabel>
+                <div style={{ fontSize: 17, padding: "6px 0" }}>
+                  <TeX tex={fullEquation} block={false} />
+                </div>
+                <div style={{ marginTop: 10, fontSize: 12, color: "#64748b",
+                  fontFamily: "'Source Serif Pro', serif", fontStyle: "italic" }}>
+                  Choice = arg max<sub>i</sub> R(i) &nbsp;·&nbsp; ε<sub>i</sub> ~ 𝒩(0, σ<sub>i</sub>²) &nbsp;·&nbsp;
+                  {kernel === "exponential" && "Shepard exponential kernel"}
+                  {kernel === "linear"      && "Linear falloff kernel"}
+                  {kernel === "cosine"      && "Cosine angular kernel"}
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 18 }}>
+                {[[C1, C1_LIGHT, "V₁"], [C2, C2_LIGHT, "V₂"], [C3, C3_LIGHT, "V₃ context"]].map(([col, bg, lbl]) => (
+                  <div key={lbl} style={{
+                    display: "flex", alignItems: "center", gap: 8,
+                    padding: "6px 12px", background: bg, borderRadius: 6,
+                    fontSize: 13, color: col, fontWeight: 600
+                  }}>
+                    <div style={{ width: 10, height: 10, borderRadius: "50%", background: col }} />
+                    {lbl}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* ═══════════ Separation control ═══════════ */}
+          <div style={{ ...cardCompact, marginBottom: 16 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 28, flexWrap: "wrap" }}>
+              <div>
+                <SubLabel>V₁–V₂ Separation</SubLabel>
+                <SegmentedControl
+                  options={Object.entries(SEPARATION_LEVELS).map(([k, { label }]) => ({ key: k, label }))}
+                  value={sepLevel}
+                  onChange={setSepLevel}
+                />
+              </div>
+              <div style={{ display: "flex", gap: 26, alignItems: "center" }}>
+                <div>
+                  <div style={{ fontSize: 11, color: "#64748b", marginBottom: 2, letterSpacing: 0.5 }}>Distance</div>
+                  <div style={{ fontSize: 18, fontWeight: 700, color: "#0f172a",
+                    fontFamily: "'JetBrains Mono', monospace" }}>{sep.toFixed(2)}</div>
+                </div>
+                <div>
+                  <div style={{ fontSize: 11, color: "#64748b", marginBottom: 2, letterSpacing: 0.5 }}>sim(V₁, V₂)</div>
+                  <div style={{ fontSize: 18, fontWeight: 700, color: "#0f172a",
+                    fontFamily: "'JetBrains Mono', monospace" }}>{simV12.toFixed(4)}</div>
+                </div>
+              </div>
+              <div style={{ flex: 1, minWidth: 200, fontSize: 13, color: "#64748b",
+                fontFamily: "'Source Serif Pro', serif", fontStyle: "italic", textAlign: "right" }}>
+                {sepLevel === "close"  && "Tight cluster — V₁ and V₂ mutually suppress strongly"}
+                {sepLevel === "medium" && "Balanced — moderate mutual suppression"}
+                {sepLevel === "far"    && "Wide gap — minimal mutual suppression"}
+              </div>
+            </div>
+          </div>
+
+          {/* ═══════════ Main grid ═══════════ */}
+          <div style={{ display: "grid", gridTemplateColumns: "auto auto 1fr", gap: 16, alignItems: "flex-start" }}>
+
+            {/* ─── Feature Space ─── */}
+            <div style={card}>
+              <SectionHeader hint="drag V₃ to move">Feature Space</SectionHeader>
+              <svg ref={spaceRef} width={SZ} height={SZ}
+                style={{
+                  cursor: "crosshair", background: "#fcfcfd",
+                  border: "1px solid #e2e8f0", borderRadius: 8,
+                  display: "block", userSelect: "none"
+                }}
+                onMouseDown={e => { dragging.current = true; moveV3(e); }}
+                onMouseMove={e => { if (dragging.current) moveV3(e); }}
+                onMouseUp={() => { dragging.current = false; }}
+                onMouseLeave={() => { dragging.current = false; }}
+              >
+                {/* Gridlines */}
+                {[0.25, 0.5, 0.75].map(t => (
+                  <g key={t}>
+                    <line x1={t*SZ} y1={0} x2={t*SZ} y2={SZ} stroke="#f1f5f9" />
+                    <line x1={0} y1={t*SZ} x2={SZ} y2={t*SZ} stroke="#f1f5f9" />
+                  </g>
+                ))}
+                {/* Axis tick labels */}
+                {[0, 0.5, 1].map(t => (
+                  <g key={`tx-${t}`}>
+                    <text x={t*SZ} y={SZ-6} textAnchor={t===0?"start":t===1?"end":"middle"}
+                      fontSize={11} fill="#94a3b8" fontFamily="JetBrains Mono">{t.toFixed(1)}</text>
+                  </g>
+                ))}
+                {[0, 0.5, 1].map(t => (
+                  <g key={`ty-${t}`}>
+                    <text x={6} y={(1-t)*SZ + 4} textAnchor="start"
+                      fontSize={11} fill="#94a3b8" fontFamily="JetBrains Mono">{t.toFixed(1)}</text>
+                  </g>
+                ))}
+                {/* Axis labels */}
+                <text x={SZ/2} y={SZ-22} textAnchor="middle" fontSize={12} fill="#64748b"
+                  fontWeight="500" letterSpacing="1">FEATURE 1</text>
+                <text x={22} y={SZ/2} textAnchor="middle" fontSize={12} fill="#64748b"
+                  fontWeight="500" letterSpacing="1"
+                  transform={`rotate(-90, 22, ${SZ/2})`}>FEATURE 2</text>
+
+                {/* Similarity rings — just 2 per option, cleaner */}
+                {[[V1pos, C1], [V2pos, C2], [V3pos, C3]].map(([pos, col], oi) =>
+                  [0.15, 0.32].map((frac, ri) => {
+                    const [cx, cy] = toSVG(pos);
+                    const r = (frac * 2.5 / Math.max(lam, 1)) * SZ;
+                    return <circle key={`${oi}-${ri}`} cx={cx} cy={cy} r={r}
+                      fill="none" stroke={col} strokeWidth={1}
+                      strokeDasharray="4,4" opacity={0.22 - ri*0.09} />;
+                  })
+                )}
+
+                {/* V1–V2 connector */}
+                {(() => {
+                  const [ax, ay] = toSVG(V1pos);
+                  const [bx, by] = toSVG(V2pos);
+                  return (
+                    <g>
+                      <line x1={ax} y1={ay} x2={bx} y2={by}
+                        stroke="#334155" strokeWidth={1.5} strokeDasharray="5,4" opacity={0.4} />
+                      <rect x={(ax+bx)/2 - 56} y={ay - 24} width={112} height={16} rx={3}
+                        fill="#ffffff" stroke="#e2e8f0" strokeWidth={0.5} />
+                      <text x={(ax+bx)/2} y={ay - 12} textAnchor="middle"
+                        fontSize={11} fill="#334155" fontWeight="500">
+                        d = {sep.toFixed(2)} · sim = {simV12.toFixed(3)}
+                      </text>
+                    </g>
+                  );
+                })()}
+
+                {/* V3 to V1/V2 lines */}
+                {[[V1pos, C1, sim1], [V2pos, C2, sim2]].map(([pos, col, s], i) => {
+                  const [ax, ay] = toSVG(pos);
+                  const [bx, by] = toSVG(V3pos);
+                  const mx = (ax+bx)/2, my = (ay+by)/2;
+                  const angle = Math.atan2(by-ay, bx-ax);
+                  const ox = -Math.sin(angle)*14, oy = Math.cos(angle)*14;
+                  return (
+                    <g key={i}>
+                      <line x1={ax} y1={ay} x2={bx} y2={by}
+                        stroke={col} strokeWidth={1.25} strokeDasharray="4,3" opacity={0.55} />
+                      <rect x={mx+ox - 28} y={my+oy - 8} width={56} height={15} rx={3}
+                        fill="#ffffff" stroke={col} strokeWidth={0.5} opacity={0.95} />
+                      <text x={mx+ox} y={my+oy+3} textAnchor="middle"
+                        fontSize={11} fill={col} fontWeight="600"
+                        fontFamily="JetBrains Mono">{s.toFixed(3)}</text>
+                    </g>
+                  );
+                })}
+
+                {/* Option nodes */}
+                {[[V1pos, C1, "V₁", V1val, 18], [V2pos, C2, "V₂", V2val, 18],
+                  [V3pos, C3, "V₃", V3val, 15]].map(([pos, col, lbl, val, r]) => {
+                  const [sx, sy] = toSVG(pos);
+                  return (
+                    <g key={lbl}>
+                      <circle cx={sx} cy={sy} r={r+3} fill={col} opacity={0.08} />
+                      <circle cx={sx} cy={sy} r={r} fill="white" stroke={col} strokeWidth={3} />
+                      <text x={sx} y={sy+5} textAnchor="middle" fontSize={13}
+                        fill={col} fontWeight="700">{lbl}</text>
+                      <rect x={sx-22} y={sy+r+4} width={44} height={15} rx={3}
+                        fill={col} opacity={0.1} />
+                      <text x={sx} y={sy+r+15} textAnchor="middle" fontSize={11}
+                        fill={col} fontWeight="600"
+                        fontFamily="JetBrains Mono">{val.toFixed(1)}</text>
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
+
+            {/* ─── Heatmap ─── */}
+            <div style={card}>
+              <SectionHeader hint={computing ? "computing…" : "P(winner | V₃ position)"}>
+                Choice Landscape
+              </SectionHeader>
+              <div style={{ position: "relative", width: SZ, height: SZ }}>
+                <canvas ref={heatRef} width={GRID} height={GRID}
+                  style={{ width: SZ, height: SZ, imageRendering: "pixelated",
+                    border: "1px solid #e2e8f0", borderRadius: 8, display: "block" }} />
+                <NodeMarker pos={V1pos} col={C1} label="V₁" size={34} />
+                <NodeMarker pos={V2pos} col={C2} label="V₂" size={34} />
+                <NodeMarker pos={V3pos} col={C3} label="V₃" size={28} />
+              </div>
+              <div style={{ display: "flex", gap: 20, marginTop: 14, fontSize: 12, color: "#475569", justifyContent: "center" }}>
+                {[[C1,"V₁ dominant"],[C2,"V₂ dominant"],[C3,"V₃ dominant"]].map(([col, txt]) => (
+                  <span key={txt} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span style={{ width: 14, height: 14, borderRadius: 4, background: col, opacity: 0.55, display: "inline-block" }} />
+                    {txt}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {/* ─── Right column ─── */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 16, minWidth: 320 }}>
+
+              {/* Probabilities */}
+              <div style={card}>
+                <SectionHeader>Choice Probability</SectionHeader>
+                {[["V₁", probs[0], C1], ["V₂", probs[1], C2], ["V₃", probs[2], C3]].map(([lbl, p, col]) => (
+                  <div key={lbl} style={{ marginBottom: 14 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between",
+                      alignItems: "baseline", marginBottom: 6 }}>
+                      <span style={{ fontSize: 14, fontWeight: 600, color: col }}>{lbl}</span>
+                      <span style={{
+                        fontSize: 16, fontWeight: p === maxP ? 700 : 500,
+                        color: p === maxP ? "#0f172a" : "#94a3b8",
+                        fontFamily: "'JetBrains Mono', monospace"
+                      }}>
+                        {(p*100).toFixed(1)}<span style={{ fontSize: 12, marginLeft: 1 }}>%</span>
+                      </span>
+                    </div>
+                    <div style={{ background: "#f1f5f9", borderRadius: 99, height: 10, overflow: "hidden" }}>
+                      <div style={{
+                        background: col, height: 10, borderRadius: 99,
+                        width: `${p*100}%`,
+                        transition: "width 0.3s ease",
+                        opacity: p === maxP ? 1 : 0.5
+                      }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Similarity readout */}
+              <div style={card}>
+                <SectionHeader>Current V₃ Position</SectionHeader>
+                <table style={{ width: "100%", fontSize: 13, borderCollapse: "collapse" }}>
+                  <tbody>
+                    {[
+                      ["d(V₃, V₁)", d1.toFixed(3), C1],
+                      ["d(V₃, V₂)", d2.toFixed(3), C2],
+                      ["sim(V₃, V₁)", sim1.toFixed(4), C1],
+                      ["sim(V₃, V₂)", sim2.toFixed(4), C2],
+                    ].map(([k,v,col]) => (
+                      <tr key={k} style={{ borderBottom: "1px solid #f1f5f9" }}>
+                        <td style={{ padding: "7px 0", color: "#475569",
+                          fontFamily: "'Source Serif Pro', serif" }}>{k}</td>
+                        <td style={{ padding: "7px 0", fontWeight: 600, color: col,
+                          textAlign: "right", fontFamily: "'JetBrains Mono', monospace" }}>{v}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div style={{
+                  marginTop: 14, padding: "10px 14px", borderRadius: 8,
+                  background: closerTo === 1 ? C1_LIGHT : C2_LIGHT,
+                  border: `1px solid ${closerTo === 1 ? "#bfdbfe" : "#fecaca"}`,
+                  fontSize: 13, color: closerTo === 1 ? C1 : C2,
+                  fontWeight: 500, lineHeight: 1.5
+                }}>
+                  V₃ suppresses <strong style={{ fontWeight: 700 }}>V{closerTo}</strong> more strongly
+                </div>
+              </div>
+
+              {/* Values */}
+              <div style={card}>
+                <SectionHeader>Option Values</SectionHeader>
+                <Slider label="V₁ value" value={V1val} min={3} max={12} step={0.1} onChange={setV1val} color={C1} />
+                <Slider label="V₂ value" value={V2val} min={3} max={12} step={0.1} onChange={setV2val} color={C2} />
+                <Slider label="V₃ value (context)" value={V3val} min={1} max={10} step={0.1} onChange={setV3val} color={C3} />
+              </div>
+
+              {/* Noise */}
+              <div style={card}>
+                <SectionHeader>Independent Noise σ</SectionHeader>
+                <Slider label="σ₁" value={s1} min={0.1} max={5} step={0.1} onChange={setS1} color={C1} />
+                <Slider label="σ₂" value={s2} min={0.1} max={5} step={0.1} onChange={setS2} color={C2} />
+                <Slider label="σ₃" value={s3} min={0.1} max={5} step={0.1} onChange={setS3} color={C3} />
+              </div>
+
+              {/* Kernel */}
+              <div style={card}>
+                <SectionHeader>Similarity Kernel</SectionHeader>
+
+                <div style={{ marginBottom: 18 }}>
+                  <SubLabel>Function</SubLabel>
+                  <SegmentedControl
+                    options={[
+                      { key: "exponential", label: "Exponential", sublabel: "exp(±λd)" },
+                      { key: "linear",      label: "Linear",      sublabel: "1 ± λd"   },
+                      { key: "cosine",      label: "Cosine",      sublabel: "cos θ"    },
+                    ]}
+                    value={kernel}
+                    onChange={setKernel}
+                  />
+                  <div style={{
+                    marginTop: 10, padding: "10px 12px", borderRadius: 6,
+                    background: "#f8fafc", border: "1px solid #e2e8f0",
+                    fontSize: 12, color: "#475569", lineHeight: 1.55
+                  }}>
+                    {kernel === "exponential" && <span><strong>Shepard exponential:</strong> smooth rapid decay with infinite range. λ controls steepness.</span>}
+                    {kernel === "linear"      && <span><strong>Linear falloff:</strong> constant rate of decrease, with a hard zero at d = 1/λ. Compact support.</span>}
+                    {kernel === "cosine"      && <span><strong>Cosine similarity:</strong> angular similarity between position vectors from the origin. λ unused.</span>}
+                  </div>
+                </div>
+
+                <div style={{ marginBottom: 18 }}>
+                  <SubLabel>Direction</SubLabel>
+                  <SegmentedControl
+                    options={[
+                      { key: "similar",    label: "Similar suppresses", sublabel: kernel === "cosine" ? "aligned compete" : kernel === "linear" ? "1 − λd" : "−λd" },
+                      { key: "dissimilar", label: "Dissimilar suppresses", sublabel: kernel === "cosine" ? "orthogonal compete" : kernel === "linear" ? "1 + λd" : "+λd" },
+                    ]}
+                    value={lamSign === -1 ? "similar" : "dissimilar"}
+                    onChange={(k) => setLamSign(k === "similar" ? -1 : 1)}
+                    activeColor={lamSign === -1 ? C1 : C2}
+                  />
+                </div>
+
+                <Slider label="λ — rate parameter"
+                  value={lam} min={0.5} max={20} step={0.5}
+                  onChange={setLam}
+                  color={kernel === "cosine" ? "#cbd5e1" : "#7c3aed"}
+                  disabled={kernel === "cosine"} />
+                <Slider label="σ_base — semisaturation" value={sigB} min={0.01} max={3} step={0.05}
+                  onChange={setSigB} color="#64748b" />
+              </div>
+            </div>
+          </div>
+
+          {/* ═══════════ Footer ═══════════ */}
+          <div style={{ marginTop: 28, textAlign: "center", fontSize: 12, color: "#94a3b8",
+            fontFamily: "'Source Serif Pro', serif", fontStyle: "italic" }}>
+            Monte Carlo simulation · {N_CUR.toLocaleString()} trials per configuration ·
+            {" "}{GRID}×{GRID} grid heatmap · {N_HEAT} trials per cell
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
